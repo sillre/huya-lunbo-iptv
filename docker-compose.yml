@@ -1,0 +1,10 @@
+services:
+  huya-lunbo-iptv:
+    build: .
+    container_name: huya-lunbo-iptv
+    restart: unless-stopped
+    ports:
+      - "8799:8799"
+    environment:
+      - PORT=8799
+      - HUYA_PAGES=2
