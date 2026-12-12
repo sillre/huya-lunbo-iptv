@@ -159,7 +159,8 @@ def build_m3u(base_url, force_refresh=False, pages=None):
 
 
 def _build_signed_candidates(stream_list):
-    cdn_order = {"AL": 0, "TX": 1, "HS": 2, "WS": 3, "HW": 4}
+    # HS (Volcengine) never blocks KSPlayer Lavf UA on M3U8 or direct .ts segments (25-31 Mbps)
+    cdn_order = {"HS": 0, "AL": 1, "TX": 2, "WS": 3, "HW": 4}
     si = sorted(stream_list, key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
     candidates = []
     for s in si:
@@ -170,8 +171,8 @@ def _build_signed_candidates(stream_list):
         if not (sn and base_u and anti):
             continue
         q = dict(urllib.parse.parse_qsl(anti))
-        uid = str(int(time.time() * 1000) % 10000000 + 1400000000)
-        seqid = str(int(uid) + int(time.time() * 1000))
+        uid = "0"
+        seqid = str(int(time.time() * 1000))
         ctype = q.get("ctype", "tars_mp")
         t_val = q.get("t", "102")
         ws_time = hex(int(time.time()) + 21600)[2:]
@@ -194,10 +195,13 @@ def _build_signed_candidates(stream_list):
             "u": uid,
             "sv": "2401090219",
         }
-        if "codec" in q:
-            params["codec"] = q["codec"]
-        full = f"{base_u}/{sn}.{suf}?{urllib.parse.urlencode(params)}"
-        candidates.append((s.get("sCdnType", ""), full))
+        for extra_k in ("codec", "txyp"):
+            if extra_k in q:
+                params[extra_k] = q[extra_k]
+        cdn_type = s.get("sCdnType", "")
+        candidates.append((cdn_type, f"{base_u}/{sn}.{suf}?{urllib.parse.urlencode(params)}"))
+        if cdn_type == "HS":
+            candidates.append(("HS_RAW", f"{base_u}/{sn}.{suf}?{anti}"))
     return candidates
 
 
@@ -259,44 +263,7 @@ def _fetch_media_playlist(url):
     return None, None
 
 
-def fetch_clean_m3u8(room_id, proxy_base=None):
-    rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
-    if not rid:
-        return None
-    now = time.time()
-    ck = (rid, "hls_media")
-    final_url = raw = None
-
-    # Keep locked to the same working CDN for up to 3h (wsTime=6h) so MEDIA-SEQUENCE never jumps mid-stream
-    cached = _room_cache.get(ck)
-    if cached and (now - cached[0] < 10800):
-        for _ in range(2):
-            try:
-                final_url, raw = _fetch_media_playlist(cached[1])
-                if raw and "#EXTINF" in raw:
-                    break
-            except Exception:
-                time.sleep(0.2)
-        if not (raw and "#EXTINF" in raw):
-            _room_cache.pop(ck, None)
-            raw = None
-
-    if not raw:
-        for _, cand_url in _get_huya_candidates(rid):
-            try:
-                final_url, raw = _fetch_media_playlist(cand_url)
-                if raw and "#EXTINF" in raw:
-                    _room_cache[ck] = (now, final_url)
-                    break
-            except Exception:
-                continue
-
-    if not raw or not final_url:
-        last = _last_m3u8.get(rid)
-        if last and (now - last[0] < 15):
-            return last[1]
-        return None
-
+def _clean_m3u8_direct(final_url, raw):
     out = []
     for line in raw.splitlines():
         s = line.strip()
@@ -307,14 +274,62 @@ def fetch_clean_m3u8(room_id, proxy_base=None):
         if s.startswith("#"):
             out.append(s)
         else:
-            full_ts = urllib.parse.urljoin(final_url, s)
-            if proxy_base:
-                out.append(f"{proxy_base}/iptv/ts?u={urllib.parse.quote(full_ts, safe='')}")
-            else:
-                out.append(full_ts)
-    result = "\n".join(out) + "\n"
-    _last_m3u8[rid] = (now, result)
-    return result
+            out.append(urllib.parse.urljoin(final_url, s))
+    return "\n".join(out) + "\n"
+
+
+def resolve_play_action(room_id):
+    rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
+    if not rid:
+        return None, None
+    now = time.time()
+    ck = (rid, "play_mode")
+
+    cached = _room_cache.get(ck)
+    if cached:
+        mode, url = cached[1]
+        if mode == "redirect" and (now - cached[0] < 60):
+            return "redirect", url
+        if mode == "clean_m3u8" and (now - cached[0] < 10800):
+            for _ in range(2):
+                try:
+                    final_url, raw = _fetch_media_playlist(url)
+                    if raw and "#EXTINF" in raw:
+                        txt = _clean_m3u8_direct(final_url, raw)
+                        _last_m3u8[rid] = (now, txt)
+                        return "m3u8", txt
+                except Exception:
+                    time.sleep(0.15)
+            _room_cache.pop(ck, None)
+
+    for _, cand_url in _get_huya_candidates(rid):
+        try:
+            req = urllib.request.Request(cand_url, headers={"User-Agent": "Lavf/60.3.100"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                final_url = r.geturl()
+                raw = r.read().decode("utf-8", errors="replace")
+            if "#EXTM3U" not in raw:
+                continue
+            if "#EXT-X-STREAM-INF" in raw:
+                final_url, raw = _fetch_media_playlist(final_url)
+                if not raw:
+                    continue
+            if "#EXTINF" not in raw:
+                continue
+            if "DISCONTINUITY" not in raw:
+                _room_cache[ck] = (now, ("redirect", final_url))
+                return "redirect", final_url
+            _room_cache[ck] = (now, ("clean_m3u8", final_url))
+            txt = _clean_m3u8_direct(final_url, raw)
+            _last_m3u8[rid] = (now, txt)
+            return "m3u8", txt
+        except Exception:
+            continue
+
+    last = _last_m3u8.get(rid)
+    if last and (now - last[0] < 20):
+        return "m3u8", last[1]
+    return None, None
 
 
 def is_allowed_ts_url(url):
@@ -476,22 +491,29 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             rid = m.group(1)
             try:
-                clean_m3u8 = fetch_clean_m3u8(rid, proxy_base=base_url)
+                mode, payload = resolve_play_action(rid)
             except Exception:
-                clean_m3u8 = None
-            if not clean_m3u8:
-                self.send_response(404)
+                mode, payload = None, None
+            if mode == "redirect" and payload:
+                self.send_response(302)
+                self.send_header("Location", payload)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            body = clean_m3u8.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
+            if mode == "m3u8" and payload:
+                body = payload.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not is_head:
+                    self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
-            if not is_head:
-                self.wfile.write(body)
             return
 
         self.send_response(404)
