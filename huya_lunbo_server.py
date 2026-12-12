@@ -64,6 +64,7 @@ ANIME_KEYWORDS = (
 
 _list_cache = {"ts": 0.0, "entries": []}
 _room_cache = {}  # (rid, key) -> (ts, url)
+_last_m3u8 = {}   # rid -> (ts, clean_m3u8_text)
 FETCH_PAGES = int(os.environ.get("HUYA_PAGES", "2"))
 
 
@@ -134,7 +135,7 @@ def build_m3u(base_url, force_refresh=False, pages=None):
                 nick = _clean_title(item.get("nick") or "")
                 if not intro:
                     intro = nick or f"轮播间 {rid}"
-                logo = (item.get("screenshot") or item.get("avatar180") or "").strip()
+                logo = (item.get("screenshot") or item.get("avatar180") or "").strip().replace(",", "%2C")
                 if logo.startswith("//"):
                     logo = "https:" + logo
                 grp, display_name = _categorize(intro, nick)
@@ -157,28 +158,9 @@ def build_m3u(base_url, force_refresh=False, pages=None):
     return "\n".join(lines) + "\n", len(entries)
 
 
-def _get_huya_candidates(room_id):
-    rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
-    if not rid:
-        return []
-    html = _http_get(f"https://m.huya.com/{rid}", UA_MOB, timeout=7)
-    m = re.search(r"window\.HNF_GLOBAL_INIT\s*=\s*(\{.*?\})\s*</script>", html, re.S)
-    if not m:
-        return []
-    data = json.loads(m.group(1))
-    si = (
-        data.get("roomInfo", {})
-        .get("tLiveInfo", {})
-        .get("tLiveStreamInfo", {})
-        .get("vStreamInfo", {})
-        .get("value", [])
-    )
-    if not si:
-        return []
-
-    cdn_order = {"HS": 0, "TX": 1, "AL": 2, "WS": 3, "HW": 4}
-    si.sort(key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
-
+def _build_signed_candidates(stream_list):
+    cdn_order = {"AL": 0, "TX": 1, "HS": 2, "WS": 3, "HW": 4}
+    si = sorted(stream_list, key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
     candidates = []
     for s in si:
         sn = s.get("sStreamName") or ""
@@ -190,8 +172,8 @@ def _get_huya_candidates(room_id):
         q = dict(urllib.parse.parse_qsl(anti))
         uid = str(int(time.time() * 1000) % 10000000 + 1400000000)
         seqid = str(int(uid) + int(time.time() * 1000))
-        ctype = q.get("ctype", "tars_mobile")
-        t_val = q.get("t", "103")
+        ctype = q.get("ctype", "tars_mp")
+        t_val = q.get("t", "102")
         ws_time = hex(int(time.time()) + 21600)[2:]
         fm_raw = urllib.parse.unquote(q.get("fm", ""))
         try:
@@ -217,6 +199,40 @@ def _get_huya_candidates(room_id):
         full = f"{base_u}/{sn}.{suf}?{urllib.parse.urlencode(params)}"
         candidates.append((s.get("sCdnType", ""), full))
     return candidates
+
+
+def _get_huya_candidates(room_id):
+    rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
+    if not rid:
+        return []
+    # Primary: official fast JSON API mp.huya.com (unlocks AL + TX + HS 100% HTTP 200)
+    try:
+        d = json.loads(_http_get(f"https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={rid}", UA_PC, timeout=6))
+        data = d.get("data") or {}
+        if data.get("liveStatus") == "ON":
+            streams = (data.get("stream") or {}).get("baseSteamInfoList") or []
+            if streams:
+                return _build_signed_candidates(streams)
+    except Exception:
+        pass
+    # Fallback: mobile page m.huya.com
+    try:
+        html = _http_get(f"https://m.huya.com/{rid}", UA_MOB, timeout=7)
+        m = re.search(r"window\.HNF_GLOBAL_INIT\s*=\s*(\{.*?\})\s*</script>", html, re.S)
+        if m:
+            data = json.loads(m.group(1))
+            si = (
+                data.get("roomInfo", {})
+                .get("tLiveInfo", {})
+                .get("tLiveStreamInfo", {})
+                .get("vStreamInfo", {})
+                .get("value", [])
+            )
+            if si:
+                return _build_signed_candidates(si)
+    except Exception:
+        pass
+    return []
 
 
 def _fetch_media_playlist(url):
@@ -251,12 +267,19 @@ def fetch_clean_m3u8(room_id, proxy_base=None):
     ck = (rid, "hls_media")
     final_url = raw = None
 
+    # Keep locked to the same working CDN for up to 3h (wsTime=6h) so MEDIA-SEQUENCE never jumps mid-stream
     cached = _room_cache.get(ck)
-    if cached and (now - cached[0] < 240):
-        try:
-            final_url, raw = _fetch_media_playlist(cached[1])
-        except Exception:
+    if cached and (now - cached[0] < 10800):
+        for _ in range(2):
+            try:
+                final_url, raw = _fetch_media_playlist(cached[1])
+                if raw and "#EXTINF" in raw:
+                    break
+            except Exception:
+                time.sleep(0.2)
+        if not (raw and "#EXTINF" in raw):
             _room_cache.pop(ck, None)
+            raw = None
 
     if not raw:
         for _, cand_url in _get_huya_candidates(rid):
@@ -269,6 +292,9 @@ def fetch_clean_m3u8(room_id, proxy_base=None):
                 continue
 
     if not raw or not final_url:
+        last = _last_m3u8.get(rid)
+        if last and (now - last[0] < 15):
+            return last[1]
         return None
 
     out = []
@@ -286,7 +312,9 @@ def fetch_clean_m3u8(room_id, proxy_base=None):
                 out.append(f"{proxy_base}/iptv/ts?u={urllib.parse.quote(full_ts, safe='')}")
             else:
                 out.append(full_ts)
-    return "\n".join(out) + "\n"
+    result = "\n".join(out) + "\n"
+    _last_m3u8[rid] = (now, result)
+    return result
 
 
 def is_allowed_ts_url(url):
@@ -409,25 +437,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            try:
-                req = urllib.request.Request(ts_url, headers={"User-Agent": UA_PC})
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    self.send_response(r.status)
-                    self.send_header("Content-Type", r.headers.get("Content-Type") or "video/mp2t")
-                    clen = r.headers.get("Content-Length")
-                    if clen:
-                        self.send_header("Content-Length", clen)
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    if not is_head:
-                        while True:
-                            chunk = r.read(65536)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception:
+            last_err = None
+            for _ in range(2):
+                try:
+                    req = urllib.request.Request(ts_url, headers={"User-Agent": UA_PC})
+                    with urllib.request.urlopen(req, timeout=12) as r:
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", r.headers.get("Content-Type") or "video/mp2t")
+                        clen = r.headers.get("Content-Length")
+                        if clen:
+                            self.send_header("Content-Length", clen)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        if not is_head:
+                            while True:
+                                chunk = r.read(65536)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    last_err = None
+                    break
+                except (BrokenPipeError, ConnectionResetError):
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    time.sleep(0.15)
+            if last_err is not None:
                 try:
                     self.send_response(502)
                     self.send_header("Content-Length", "0")
