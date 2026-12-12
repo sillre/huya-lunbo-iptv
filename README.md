@@ -9,15 +9,15 @@
 网上常见的静态轮播 M3U 链接通常存在 3 个痛点：
 1. **几小时就过期**：直播流签名时效短，静态文件很快大面积失效。
 2. **公网反代晚高峰卡顿**：免费公网中转节点挤爆或绕路海外，反复缓冲。
-3. **Apple TV (APTV / KSPlayer) 没声音或 403**：
-   - 虎牙 CDN 会直接把 FFmpeg / KSPlayer 默认的 `Lavf` 标识拦截为 `403 Forbidden`；
-   - 部分 CDN 返回的 HLS 开头带 `#EXT-X-DISCONTINUITY` 断层标记，会导致 Apple TV 播放时有画面无声音；
-   - 部分腾讯 CDN 返回二级 Master M3U8 + 纯 IP 调度节点，普通播放器兼容性差。
+3. **Apple TV (APTV / KSPlayer) 没声音、闪退或播一会 403 断流**：
+   - 虎牙对匿名 HLS（`m3u8`）限流极严，连续拉流十几秒就会触发 `403 Forbidden`，且冷启动经常只吐 1 个切片（`segs=1`）；
+   - 部分 CDN 返回的 HLS 带 `#EXT-X-DISCONTINUITY` 断层标记，会导致 Apple TV 有画面无声音；
+   - 原始 FLV 流夹带自定义脚本/弹幕轨，容易导致部分播放器异常或闪退。
 
 本项目全部在本地轻量化解决：
 - **零外部依赖**：仅使用 Python 3.8+ 标准库，内存占用极低（~15MB），软路由 / OpenWrt / NAS / 树莓派 / 电脑都能直接跑。
-- **动态签名 + 多 CDN 容错**：自动轮询火山 / 腾讯 / 阿里 / 网宿等国内高速 CDN，自动展开二级 M3U8，永不失效、国内直连秒开。
-- **专治 APTV 无声与 403**：自动清洗 `#EXT-X-DISCONTINUITY` 标记，并对 `.ts` 分片做本地防 403 透传（内置严格 SSRF 防护，屏蔽所有内网/私有 IP）。
+- **官方 WUP 持久令牌 + 多 CDN 容灾**：纯 Python 实现 `wup.huya.com` (`getCdnTokenInfoEx`) 协议，自动按 `阿里 -> 腾讯 -> 火山` 顺序建链，长连接不触发 HLS 403 限流。
+- **实时无损封装标准 HTTP-TS (`video/mp2t`)**：内置纯 Python FLV (H.264 + AAC) → ISO 13818-1 MPEG-TS 实时重封装引擎，剔除脏脚本轨、单播长连零缓冲、上游断链自动无感重连，与运营商 IPTV 组播转单播（udpxy）格式完全一致，Apple TV APTV 默认播放器即开即播。
 
 ---
 

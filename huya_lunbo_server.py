@@ -5,19 +5,22 @@ Huya Lunbo IPTV (虎牙一起看 · 明星/电影/剧集 24 小时高清轮播�
 特性:
 - 零第三方依赖 (仅需 Python 3.8+ 标准库)，适用于 OpenWrt / NAS / Linux / Docker / Windows
 - 实时拉取虎牙「一起看」(gameId=2135) 在线高清轮播间，自动按中文分 5 组并附带高清封面
-- 自动多 CDN 轮询 (HS/TX/AL/WS) + 二级 Master M3U8 自动展开
-- 自动剥离 #EXT-X-DISCONTINUITY 断层标记，解决 Apple TV (APTV / AVPlayer / KSPlayer) 有画面无声音问题
-- 本地流式透传视频分片并修正 User-Agent，解决 KSPlayer/FFmpeg 默认 Lavf UA 被 CDN 403 拦截问题
-- 严格阻断私有/局域网/回环 IP，防止 SSRF 风险
+- 通过虎牙官方 WUP 协议 (wup.huya.com getCdnTokenInfoEx) 获取 PC 客户端持久防盗链令牌，
+  彻底解决匿名 HLS 20 秒限流 403、冷启动单切片 (segs=1) 与播一会断流问题
+- 内置纯 Python 零依赖 FLV (H.264 + AAC) -> ISO 13818-1 标准 MPEG-TS (video/mp2t) 实时无损重封装引擎，
+  自动剔除脏 ScriptData/弹幕轨，支持上游断链自动无感重连切 CDN (AL -> TX -> HS)
+- 完美兼容 Apple TV (APTV 默认播放器)、TiviMate、Kodi、VLC、PotPlayer、TVBox
 """
 
 import argparse
 import base64
 import hashlib
-import ipaddress
 import json
 import os
+import random
 import re
+import socket
+import struct
 import time
 import urllib.parse
 import urllib.request
@@ -31,6 +34,7 @@ UA_MOB = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 )
+HYSDK_UA = "HYSDK(Windows, 30000002)_APP(pc_exe&7060000&official)_SDK(trans&2.32.3.5646)"
 
 STAR_KEYWORDS = [
     ("周星驰", ("周星驰", "星爷", "周星星", "星仔", "达叔", "达文西", "功夫", "大话西游", "喜剧之王", "逃学威龙", "唐伯虎")),
@@ -63,8 +67,7 @@ ANIME_KEYWORDS = (
 )
 
 _list_cache = {"ts": 0.0, "entries": []}
-_room_cache = {}  # (rid, key) -> (ts, url)
-_last_m3u8 = {}   # rid -> (ts, clean_m3u8_text)
+_room_meta_cache = {}  # rid -> (ts, puid, stream_list)
 FETCH_PAGES = int(os.environ.get("HUYA_PAGES", "2"))
 
 
@@ -94,8 +97,9 @@ def _categorize(title, nick):
     return "🔥 热门一起看", title
 
 
-def build_m3u(base_url, force_refresh=False, pages=None):
+def build_m3u(base_url, force_refresh=False, pages=None, fmt="ts"):
     now = time.time()
+    ext = "flv" if fmt == "flv" else "ts"
     pg_count = max(1, min(5, int(pages or FETCH_PAGES)))
     if not force_refresh and _list_cache["entries"] and (now - _list_cache["ts"] < 600):
         entries = _list_cache["entries"]
@@ -153,215 +157,612 @@ def build_m3u(base_url, force_refresh=False, pages=None):
             f'#EXTINF:-1 tvg-id="huya_{rid}" tvg-name="{safe_name}"{logo_attr} '
             f'group-title="{grp}",{safe_name}'
         )
-        lines.append(f"{base_url}/iptv/huya/{rid}.m3u8")
+        lines.append(f"{base_url}/iptv/huya/{rid}.{ext}")
 
     return "\n".join(lines) + "\n", len(entries)
 
 
-def _build_signed_candidates(stream_list):
-    # HS (Volcengine) never blocks KSPlayer Lavf UA on M3U8 or direct .ts segments (25-31 Mbps)
-    cdn_order = {"HS": 0, "AL": 1, "TX": 2, "WS": 3, "HW": 4}
-    si = sorted(stream_list, key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
-    candidates = []
-    for s in si:
-        sn = s.get("sStreamName") or ""
-        base_u = s.get("sHlsUrl") or ""
-        suf = s.get("sHlsUrlSuffix") or "m3u8"
-        anti = s.get("sHlsAntiCode") or ""
-        if not (sn and base_u and anti):
-            continue
-        q = dict(urllib.parse.parse_qsl(anti))
-        uid = "0"
-        seqid = str(int(time.time() * 1000))
-        ctype = q.get("ctype", "tars_mp")
-        t_val = q.get("t", "102")
-        ws_time = hex(int(time.time()) + 21600)[2:]
-        fm_raw = urllib.parse.unquote(q.get("fm", ""))
-        try:
-            fm = base64.b64decode(fm_raw).decode("utf-8", errors="ignore")
-        except Exception:
-            fm = ""
-        u_prefix = fm.split("_")[0] if fm else ""
-        h = hashlib.md5(f"{seqid}|{ctype}|{t_val}".encode()).hexdigest()
-        ws_secret = hashlib.md5(f"{u_prefix}_{uid}_{sn}_{h}_{ws_time}".encode()).hexdigest()
-        params = {
-            "wsSecret": ws_secret,
-            "wsTime": ws_time,
-            "seqid": seqid,
-            "ctype": ctype,
-            "ver": "1",
-            "fs": q.get("fs", ""),
-            "t": t_val,
-            "u": uid,
-            "sv": "2401090219",
-        }
-        for extra_k in ("codec", "txyp"):
-            if extra_k in q:
-                params[extra_k] = q[extra_k]
-        cdn_type = s.get("sCdnType", "")
-        candidates.append((cdn_type, f"{base_u}/{sn}.{suf}?{urllib.parse.urlencode(params)}"))
-        if cdn_type == "HS":
-            candidates.append(("HS_RAW", f"{base_u}/{sn}.{suf}?{anti}"))
-    return candidates
+# ---------------------------------------------------------------------------
+# Pure-Python Huya WUP/TARS v3 Client (getCdnTokenInfoEx) & AntiCode Signer
+# ---------------------------------------------------------------------------
+def _tars_head(tag, typ):
+    return bytes([(tag << 4) | typ]) if tag < 15 else bytes([0xF0 | typ, tag])
 
 
-def _get_huya_candidates(room_id):
-    rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
-    if not rid:
-        return []
-    # Primary: official fast JSON API mp.huya.com (unlocks AL + TX + HS 100% HTTP 200)
+def _tars_int(tag, val):
+    if val == 0:
+        return _tars_head(tag, 12)
+    if -128 <= val <= 127:
+        return _tars_head(tag, 0) + struct.pack(">b", val)
+    if -32768 <= val <= 32767:
+        return _tars_head(tag, 1) + struct.pack(">h", val)
+    if -2147483648 <= val <= 2147483647:
+        return _tars_head(tag, 2) + struct.pack(">i", val)
+    return _tars_head(tag, 3) + struct.pack(">q", val)
+
+
+def _tars_str(tag, s):
+    b = s.encode("utf-8")
+    if len(b) <= 255:
+        return _tars_head(tag, 6) + bytes([len(b)]) + b
+    return _tars_head(tag, 7) + struct.pack(">I", len(b)) + b
+
+
+def _tars_bytes(tag, b):
+    return _tars_head(tag, 13) + bytes([0]) + _tars_int(0, len(b)) + b
+
+
+def _tars_struct(tag, inner):
+    return _tars_head(tag, 10) + inner + bytes([0x0B])
+
+
+def _tars_map(tag, items):
+    return _tars_head(tag, 8) + _tars_int(0, len(items)) + b"".join(k + v for k, v in items)
+
+
+def get_wup_cdn_token(stream_name, timeout=5):
+    """Call http://wup.huya.com liveui.getCdnTokenInfoEx to obtain an official PC client antiCode."""
+    t_id = (
+        _tars_int(0, 0)
+        + _tars_str(1, "")
+        + _tars_str(2, "")
+        + _tars_str(3, "pc_exe&7060000&official")
+        + _tars_str(4, "")
+        + _tars_int(5, 0)
+        + _tars_str(6, "")
+        + _tars_str(7, "")
+    )
+    req_inner = (
+        _tars_str(0, "")
+        + _tars_str(1, stream_name)
+        + _tars_int(2, 0)
+        + _tars_struct(3, t_id)
+        + _tars_int(4, 66)
+    )
+    s_buf = _tars_map(0, [(_tars_str(0, "tReq"), _tars_bytes(1, _tars_struct(0, req_inner)))])
+    pkt = (
+        _tars_int(1, 3)
+        + _tars_int(2, 0)
+        + _tars_int(3, 0)
+        + _tars_int(4, 1)
+        + _tars_str(5, "liveui")
+        + _tars_str(6, "getCdnTokenInfoEx")
+        + _tars_bytes(7, s_buf)
+        + _tars_int(8, 0)
+        + _tars_map(9, [])
+        + _tars_map(10, [])
+    )
+    payload = struct.pack(">I", len(pkt) + 4) + pkt
+    req = urllib.request.Request(
+        "http://wup.huya.com",
+        data=payload,
+        headers={
+            "User-Agent": HYSDK_UA,
+            "Origin": "https://m.huya.com/",
+            "Referer": "https://m.huya.com/",
+            "Content-Type": "application/octet-stream",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    m = re.search(rb"wsSecret=[0-9a-fA-F]{32}[^\x00-\x1f]{5,400}", raw)
+    return m.group(0).decode("utf-8", errors="ignore") if m else None
+
+
+def _rotl64(t):
+    low = t & 0xFFFFFFFF
+    return (t & ~0xFFFFFFFF) | (((low << 8) | (low >> 24)) & 0xFFFFFFFF)
+
+
+def _build_anti_code(stream, presenter_uid, anti_code):
+    q = dict(urllib.parse.parse_qsl(anti_code))
+    if "fm" not in q or "wsTime" not in q:
+        return anti_code
+    ctype = q.get("ctype", "huya_pc_exe")
+    platform_id = int(q.get("t") or 0)
+    is_wap = (platform_id == 103)
+    seq_id = presenter_uid + int(time.time() * 1000)
+    secret_hash = hashlib.md5(f"{seq_id}|{ctype}|{platform_id}".encode()).hexdigest()
+    convert_uid = _rotl64(presenter_uid)
+    calc_uid = presenter_uid if is_wap else convert_uid
+    fm_dec = urllib.parse.unquote(q["fm"])
+    try:
+        secret_prefix = base64.b64decode(fm_dec).decode("utf-8", errors="ignore").split("_")[0]
+    except Exception:
+        secret_prefix = ""
+    ws_time = q["wsTime"]
+    ws_secret = hashlib.md5(f"{secret_prefix}_{calc_uid}_{stream}_{secret_hash}_{ws_time}".encode()).hexdigest()
+    res = {
+        "wsSecret": ws_secret,
+        "wsTime": ws_time,
+        "seqid": str(seq_id),
+        "ctype": ctype,
+        "ver": "1",
+        "fs": q.get("fs", ""),
+        "fm": q["fm"],
+        "t": str(platform_id),
+    }
+    if "txyp" in q:
+        res["txyp"] = q["txyp"]
+    if is_wap:
+        ct = int((int(ws_time, 16) + random.random()) * 1000)
+        uuid = str(int(((ct % 10000000000) + random.random()) * 1000 % 0xFFFFFFFF))
+        res["uid"] = str(presenter_uid)
+        res["uuid"] = uuid
+    else:
+        res["u"] = str(convert_uid)
+    return urllib.parse.urlencode(res)
+
+
+def _fetch_room_meta(rid, force=False):
+    now = time.time()
+    cached = _room_meta_cache.get(rid)
+    if not force and cached and (now - cached[0] < 300):
+        return cached[1], cached[2]
+
     try:
         d = json.loads(_http_get(f"https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={rid}", UA_PC, timeout=6))
         data = d.get("data") or {}
         if data.get("liveStatus") == "ON":
+            puid = int((data.get("liveData") or {}).get("uid") or (data.get("profileInfo") or {}).get("uid") or 0)
             streams = (data.get("stream") or {}).get("baseSteamInfoList") or []
             if streams:
-                return _build_signed_candidates(streams)
+                cdn_order = {"AL": 0, "TX": 1, "HS": 2, "WS": 3, "HW": 4}
+                streams = sorted(streams, key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
+                _room_meta_cache[rid] = (now, puid, streams)
+                return puid, streams
     except Exception:
         pass
-    # Fallback: mobile page m.huya.com
+
     try:
         html = _http_get(f"https://m.huya.com/{rid}", UA_MOB, timeout=7)
         m = re.search(r"window\.HNF_GLOBAL_INIT\s*=\s*(\{.*?\})\s*</script>", html, re.S)
         if m:
             data = json.loads(m.group(1))
-            si = (
-                data.get("roomInfo", {})
-                .get("tLiveInfo", {})
-                .get("tLiveStreamInfo", {})
-                .get("vStreamInfo", {})
-                .get("value", [])
-            )
-            if si:
-                return _build_signed_candidates(si)
+            t_live = data.get("roomInfo", {}).get("tLiveInfo", {})
+            puid = int(t_live.get("lPresenterUid") or t_live.get("lYyid") or 0)
+            streams = t_live.get("tLiveStreamInfo", {}).get("vStreamInfo", {}).get("value", [])
+            if streams:
+                cdn_order = {"AL": 0, "TX": 1, "HS": 2, "WS": 3, "HW": 4}
+                streams = sorted(streams, key=lambda x: cdn_order.get(x.get("sCdnType", ""), 9))
+                _room_meta_cache[rid] = (now, puid, streams)
+                return puid, streams
     except Exception:
         pass
-    return []
+
+    return 0, []
 
 
-def _fetch_media_playlist(url):
-    cur_url = url
-    for _ in range(2):
-        req = urllib.request.Request(cur_url, headers={"User-Agent": UA_PC})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            final_url = r.geturl()
-            raw = r.read().decode("utf-8", errors="replace")
-        if "#EXTM3U" not in raw:
-            return None, None
-        if "#EXT-X-STREAM-INF" in raw:
-            sub = None
-            for line in raw.splitlines():
-                s = line.strip()
-                if s and not s.startswith("#"):
-                    sub = urllib.parse.urljoin(final_url, s)
-                    break
-            if not sub:
-                return None, None
-            cur_url = sub
-            continue
-        return final_url, raw
-    return None, None
-
-
-def _clean_m3u8_direct(final_url, raw):
-    out = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("#EXT-X-DISCONTINUITY"):
-            continue
-        if s.startswith("#"):
-            out.append(s)
-        else:
-            out.append(urllib.parse.urljoin(final_url, s))
-    return "\n".join(out) + "\n"
-
-
-def resolve_play_action(room_id):
+def get_wup_flv_candidates(room_id, force_meta=False):
     rid = re.sub(r"[^0-9A-Za-z_-]", "", str(room_id or ""))
     if not rid:
-        return None, None
-    now = time.time()
-    ck = (rid, "play_mode")
+        return []
+    puid, streams = _fetch_room_meta(rid, force=force_meta)
+    if not streams:
+        return []
+    stream_name = streams[0].get("sStreamName") or ""
+    if not stream_name:
+        return []
+    token = None
+    try:
+        token = get_wup_cdn_token(stream_name, timeout=5)
+    except Exception:
+        token = None
 
-    cached = _room_cache.get(ck)
-    if cached:
-        mode, url = cached[1]
-        if mode == "redirect" and (now - cached[0] < 60):
-            return "redirect", url
-        if mode == "clean_m3u8" and (now - cached[0] < 10800):
-            for _ in range(2):
-                try:
-                    final_url, raw = _fetch_media_playlist(url)
-                    if raw and "#EXTINF" in raw:
-                        txt = _clean_m3u8_direct(final_url, raw)
-                        _last_m3u8[rid] = (now, txt)
-                        return "m3u8", txt
-                except Exception:
-                    time.sleep(0.15)
-            _room_cache.pop(ck, None)
+    cands = []
+    for s in streams:
+        sn = s.get("sStreamName") or stream_name
+        flv_u = s.get("sFlvUrl") or ""
+        flv_s = s.get("sFlvUrlSuffix") or "flv"
+        if not flv_u:
+            continue
+        raw_ac = token or (s.get("sFlvAntiCode") or "")
+        if not raw_ac:
+            continue
+        signed_ac = _build_anti_code(sn, puid or 1460000000001, raw_ac)
+        cands.append((s.get("sCdnType", "?"), f"{flv_u}/{sn}.{flv_s}?{signed_ac}&codec=264"))
+    return cands
 
-    for _, cand_url in _get_huya_candidates(rid):
+
+def resolve_huya_flv(room_id):
+    cands = get_wup_flv_candidates(room_id)
+    for _, url in cands:
         try:
-            req = urllib.request.Request(cand_url, headers={"User-Agent": "Lavf/60.3.100"})
-            with urllib.request.urlopen(req, timeout=5) as r:
-                final_url = r.geturl()
-                raw = r.read().decode("utf-8", errors="replace")
-            if "#EXTM3U" not in raw:
-                continue
-            if "#EXT-X-STREAM-INF" in raw:
-                final_url, raw = _fetch_media_playlist(final_url)
-                if not raw:
-                    continue
-            if "#EXTINF" not in raw:
-                continue
-            if "DISCONTINUITY" not in raw:
-                _room_cache[ck] = (now, ("redirect", final_url))
-                return "redirect", final_url
-            _room_cache[ck] = (now, ("clean_m3u8", final_url))
-            txt = _clean_m3u8_direct(final_url, raw)
-            _last_m3u8[rid] = (now, txt)
-            return "m3u8", txt
+            req = urllib.request.Request(url, headers={"User-Agent": HYSDK_UA})
+            with urllib.request.urlopen(req, timeout=4) as r:
+                if r.status == 200 and r.read(16).startswith(b"FLV"):
+                    return url
         except Exception:
             continue
-
-    last = _last_m3u8.get(rid)
-    if last and (now - last[0] < 20):
-        return "m3u8", last[1]
-    return None, None
+    return cands[0][1] if cands else None
 
 
-def is_allowed_ts_url(url):
-    try:
-        p = urllib.parse.urlparse(url)
-        if p.scheme not in ("http", "https"):
-            return False
-        host = (p.hostname or "").lower()
-        if not host:
-            return False
+def _read_exact(fp, n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = fp.read(n - len(buf))
+        if not c:
+            return None
+        buf.extend(c)
+    return bytes(buf)
+
+
+def open_wup_flv_stream(room_id, force_meta=False):
+    cands = get_wup_flv_candidates(room_id, force_meta=force_meta)
+    for cdn, url in cands:
         try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
-                return False
-            pl = (p.path or "").lower()
-            return ("huya" in pl) or pl.endswith(".ts") or pl.endswith(".m3u8")
-        except ValueError:
+            req = urllib.request.Request(url, headers={"User-Agent": HYSDK_UA})
+            resp = urllib.request.urlopen(req, timeout=6)
+            hdr = _read_exact(resp, 13)
+            if hdr and hdr.startswith(b"FLV"):
+                return cdn, resp, hdr
+            try:
+                resp.close()
+            except Exception:
+                pass
+        except Exception:
+            continue
+    return None, None, None
+
+
+# ---------------------------------------------------------------------------
+# Zero-Dependency Streaming FLV (H.264 + AAC) -> Standard MPEG-TS Remuxer
+# ---------------------------------------------------------------------------
+def _make_crc32_table():
+    tbl = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (c & 0x80000000) else ((c << 1) & 0xFFFFFFFF)
+        tbl.append(c)
+    return tbl
+
+
+_CRC32_TBL = _make_crc32_table()
+
+
+def _mpeg_crc32(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c = ((c << 8) & 0xFFFFFFFF) ^ _CRC32_TBL[((c >> 24) ^ b) & 0xFF]
+    return c
+
+
+class FlvToTsRemuxer:
+    """Streaming FLV (H.264 + AAC) -> ISO 13818-1 MPEG-TS (video/mp2t) remuxer."""
+    PID_PAT = 0x0000
+    PID_PMT = 0x1000
+    PID_VID = 0x0100
+    PID_AUD = 0x0101
+
+    def __init__(self):
+        self.cc = {self.PID_PAT: 0, self.PID_PMT: 0, self.PID_VID: 0, self.PID_AUD: 0}
+        self.nalu_len_size = 4
+        self.sps_pps = b""
+        self.aac_profile = 1
+        self.aac_freq_idx = 4
+        self.aac_chan_cfg = 2
+        self.aac_ready = False
+        self.t0_ms = None
+        self.base_offset_ms = 1000
+        self.last_out_ms = 1000
+        self.sent_pat_pmt = False
+        self.last_pcr_ms = -1000
+        self._pat_sec = self._build_pat()
+        self._pmt_sec = self._build_pmt()
+
+    def rebase_for_reconnect(self):
+        self.base_offset_ms = self.last_out_ms + 60
+        self.t0_ms = None
+        self.last_pcr_ms = -1000
+
+    def _build_pat(self):
+        sec = bytes([0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01,
+                     0xE0 | (self.PID_PMT >> 8), self.PID_PMT & 0xFF])
+        return sec + struct.pack(">I", _mpeg_crc32(sec))
+
+    def _build_pmt(self):
+        body = bytes([
+            0x00, 0x01, 0xC1, 0x00, 0x00,
+            0xE0 | (self.PID_VID >> 8), self.PID_VID & 0xFF,
+            0xF0, 0x00,
+            0x1B, 0xE0 | (self.PID_VID >> 8), self.PID_VID & 0xFF, 0xF0, 0x00,
+            0x0F, 0xE0 | (self.PID_AUD >> 8), self.PID_AUD & 0xFF, 0xF0, 0x00,
+        ])
+        sec_len = len(body) + 4
+        sec = bytes([0x02, 0xB0 | ((sec_len >> 8) & 0x0F), sec_len & 0xFF]) + body
+        return sec + struct.pack(">I", _mpeg_crc32(sec))
+
+    def _next_cc(self, pid):
+        v = self.cc[pid]
+        self.cc[pid] = (v + 1) & 0x0F
+        return v
+
+    def _pack_psi(self, pid, section):
+        pkt = bytearray(188)
+        pkt[0] = 0x47
+        pkt[1] = 0x40 | ((pid >> 8) & 0x1F)
+        pkt[2] = pid & 0xFF
+        pkt[3] = 0x10 | self._next_cc(pid)
+        pkt[4] = 0x00
+        n = len(section)
+        pkt[5:5 + n] = section
+        for i in range(5 + n, 188):
+            pkt[i] = 0xFF
+        return bytes(pkt)
+
+    def emit_pat_pmt(self):
+        return self._pack_psi(self.PID_PAT, self._pat_sec) + self._pack_psi(self.PID_PMT, self._pmt_sec)
+
+    @staticmethod
+    def _encode_pts_dts(marker_bits, ts90):
+        ts = ts90 & 0x1FFFFFFFF
+        return bytes([
+            (marker_bits << 4) | (((ts >> 30) & 0x07) << 1) | 1,
+            (ts >> 22) & 0xFF,
+            (((ts >> 15) & 0x7F) << 1) | 1,
+            (ts >> 7) & 0xFF,
+            ((ts & 0x7F) << 1) | 1,
+        ])
+
+    @staticmethod
+    def _encode_pcr(pcr90):
+        base = pcr90 & 0x1FFFFFFFF
+        return bytes([
+            (base >> 25) & 0xFF,
+            (base >> 17) & 0xFF,
+            (base >> 9) & 0xFF,
+            (base >> 1) & 0xFF,
+            ((base & 1) << 7) | 0x7E,
+            0x00,
+        ])
+
+    def _packetize_pes(self, pid, pes, pcr90=None, random_access=False):
+        out = bytearray()
+        mv = memoryview(pes)
+        pos = 0
+        total = len(pes)
+        first = True
+        while pos < total:
+            rem = total - pos
+            adapt = None
+            if first and (pcr90 is not None or random_access):
+                flags = (0x40 if random_access else 0x00) | (0x10 if pcr90 is not None else 0x00)
+                adapt = bytearray([flags])
+                if pcr90 is not None:
+                    adapt.extend(self._encode_pcr(pcr90))
+            max_payload = 184 if adapt is None else (184 - 1 - len(adapt))
+            if rem < max_payload:
+                stuff = max_payload - rem
+                if adapt is None:
+                    if stuff == 1:
+                        adapt = b""
+                    else:
+                        adapt = bytearray(stuff - 1)
+                        adapt[0] = 0x00
+                        for i in range(1, stuff - 1):
+                            adapt[i] = 0xFF
+                else:
+                    adapt.extend(b"\xFF" * stuff)
+                take = rem
+            else:
+                take = max_payload
+
+            cc = self._next_cc(pid)
+            b1 = (0x40 if first else 0x00) | ((pid >> 8) & 0x1F)
+            b2 = pid & 0xFF
+            if adapt is None:
+                out.extend((0x47, b1, b2, 0x10 | cc))
+            else:
+                out.extend((0x47, b1, b2, 0x30 | cc, len(adapt)))
+                out.extend(adapt)
+            out.extend(mv[pos:pos + take])
+            pos += take
+            first = False
+        return bytes(out)
+
+    def _ts90(self, ts_ms):
+        if self.t0_ms is None:
+            self.t0_ms = ts_ms
+        delta = (ts_ms - self.t0_ms) & 0xFFFFFFFF
+        if delta > 0x80000000:
+            delta = 0
+        out_ms = self.base_offset_ms + delta
+        if out_ms > self.last_out_ms:
+            self.last_out_ms = out_ms
+        return (out_ms * 90) & 0x1FFFFFFFF
+
+    def feed_tag(self, tag_type, ts_ms, payload):
+        if not payload:
+            return b""
+        if tag_type == 9:
+            return self._handle_video(ts_ms, payload)
+        if tag_type == 8:
+            return self._handle_audio(ts_ms, payload)
+        return b""
+
+    def _handle_video(self, ts_ms, payload):
+        if len(payload) < 5:
+            return b""
+        frame_type = (payload[0] >> 4) & 0x0F
+        codec_id = payload[0] & 0x0F
+        if codec_id != 7:
+            return b""
+        pkt_type = payload[1]
+        if pkt_type == 0:
+            cfg = payload[5:]
+            if len(cfg) < 7:
+                return b""
+            self.nalu_len_size = (cfg[4] & 0x03) + 1
+            num_sps = cfg[5] & 0x1F
+            off = 6
+            buf = bytearray()
+            for _ in range(num_sps):
+                if off + 2 > len(cfg):
+                    break
+                slen = (cfg[off] << 8) | cfg[off + 1]
+                off += 2
+                if off + slen > len(cfg):
+                    break
+                buf.extend(b"\x00\x00\x00\x01")
+                buf.extend(cfg[off:off + slen])
+                off += slen
+            if off < len(cfg):
+                num_pps = cfg[off]
+                off += 1
+                for _ in range(num_pps):
+                    if off + 2 > len(cfg):
+                        break
+                    plen = (cfg[off] << 8) | cfg[off + 1]
+                    off += 2
+                    if off + plen > len(cfg):
+                        break
+                    buf.extend(b"\x00\x00\x00\x01")
+                    buf.extend(cfg[off:off + plen])
+                    off += plen
+            if buf:
+                self.sps_pps = bytes(buf)
+            return b""
+
+        if pkt_type != 1 or not self.sps_pps:
+            return b""
+
+        cts = (payload[2] << 16) | (payload[3] << 8) | payload[4]
+        if cts & 0x800000:
+            cts -= 0x1000000
+        if cts < 0:
+            cts = 0
+
+        is_key = (frame_type == 1)
+        data = payload[5:]
+        nlen = len(data)
+        lsz = self.nalu_len_size
+        off = 0
+        has_aud = False
+        has_sps = False
+        nalus = bytearray()
+        while off + lsz <= nlen:
+            sz = int.from_bytes(data[off:off + lsz], "big")
+            off += lsz
+            if sz <= 0 or off + sz > nlen:
+                break
+            nt = data[off] & 0x1F
+            if nt == 9:
+                has_aud = True
+            elif nt == 7:
+                has_sps = True
+            nalus.extend(b"\x00\x00\x00\x01")
+            nalus.extend(data[off:off + sz])
+            off += sz
+        if not nalus:
+            return b""
+
+        au = bytearray()
+        if not has_aud:
+            au.extend(b"\x00\x00\x00\x01\x09\xf0")
+        if is_key and not has_sps:
+            au.extend(self.sps_pps)
+        au.extend(nalus)
+
+        dts90 = self._ts90(ts_ms)
+        pts90 = (dts90 + cts * 90) & 0x1FFFFFFFF
+        if cts != 0:
+            pes_hdr = (
+                b"\x00\x00\x01\xE0\x00\x00\x80\xC0\x0A"
+                + self._encode_pts_dts(3, pts90)
+                + self._encode_pts_dts(1, dts90)
+            )
+        else:
+            pes_hdr = b"\x00\x00\x01\xE0\x00\x00\x80\x80\x05" + self._encode_pts_dts(2, pts90)
+
+        out = bytearray()
+        if is_key or not self.sent_pat_pmt:
+            out.extend(self.emit_pat_pmt())
+            self.sent_pat_pmt = True
+        need_pcr = is_key or (ts_ms - self.last_pcr_ms >= 40) or (ts_ms < self.last_pcr_ms)
+        if need_pcr:
+            self.last_pcr_ms = ts_ms
+        out.extend(self._packetize_pes(self.PID_VID, pes_hdr + au, pcr90=(dts90 if need_pcr else None), random_access=is_key))
+        return bytes(out)
+
+    def _handle_audio(self, ts_ms, payload):
+        if len(payload) < 3:
+            return b""
+        fmt = (payload[0] >> 4) & 0x0F
+        if fmt != 10:
+            return b""
+        pkt_type = payload[1]
+        if pkt_type == 0:
+            cfg = payload[2:]
+            if len(cfg) >= 2:
+                aot = (cfg[0] >> 3) & 0x1F
+                self.aac_profile = max(0, aot - 1) & 0x03
+                self.aac_freq_idx = ((cfg[0] & 0x07) << 1) | ((cfg[1] >> 7) & 0x01)
+                self.aac_chan_cfg = (cfg[1] >> 3) & 0x0F
+                self.aac_ready = True
+            return b""
+        if pkt_type != 1 or not self.aac_ready or not self.sent_pat_pmt:
+            return b""
+        raw = payload[2:]
+        flen = len(raw) + 7
+        adts = bytes([
+            0xFF, 0xF1,
+            ((self.aac_profile & 0x03) << 6) | ((self.aac_freq_idx & 0x0F) << 2) | ((self.aac_chan_cfg >> 2) & 0x01),
+            ((self.aac_chan_cfg & 0x03) << 6) | ((flen >> 11) & 0x03),
+            (flen >> 3) & 0xFF,
+            ((flen & 0x07) << 5) | 0x1F,
+            0xFC,
+        ]) + raw
+        pts90 = self._ts90(ts_ms)
+        plen = len(adts) + 8
+        pes_hdr = b"\x00\x00\x01\xC0" + struct.pack(">H", plen if plen <= 65535 else 0) + b"\x80\x80\x05" + self._encode_pts_dts(2, pts90)
+        return self._packetize_pes(self.PID_AUD, pes_hdr + adts)
+
+
+def pipe_flv_to_ts(resp, remux, write_fn):
+    sent = 0
+    batch = bytearray()
+    last_flush = time.monotonic()
+    try:
+        while True:
+            th = _read_exact(resp, 11)
+            if not th:
+                return sent, False, "upstream_eof"
+            tt = th[0] & 0x1F
+            dsz = (th[1] << 16) | (th[2] << 8) | th[3]
+            ts_ms = (th[7] << 24) | (th[4] << 16) | (th[5] << 8) | th[6]
+            if dsz > 4 * 1024 * 1024:
+                return sent, False, "bad_tag_size"
+            body = _read_exact(resp, dsz + 4)
+            if not body:
+                return sent, False, "upstream_eof_body"
+            pkt = remux.feed_tag(tt, ts_ms, body[:-4])
+            if pkt:
+                batch.extend(pkt)
+                now = time.monotonic()
+                if len(batch) >= 16384 or (now - last_flush) >= 0.04:
+                    try:
+                        write_fn(bytes(batch))
+                    except (BrokenPipeError, ConnectionResetError, OSError) as ce:
+                        batch.clear()
+                        return sent, True, f"client_closed:{type(ce).__name__}"
+                    sent += len(batch)
+                    batch.clear()
+                    last_flush = now
+    except Exception as e:
+        return sent, False, f"upstream_err:{type(e).__name__}:{e}"
+    finally:
+        if batch:
+            try:
+                write_fn(bytes(batch))
+                sent += len(batch)
+            except Exception:
+                pass
+        try:
+            resp.close()
+        except Exception:
             pass
-        return (
-            host.endswith(".huya.com")
-            or host.endswith(".msstatic.com")
-            or host.endswith(".volcfcdndvs.com")
-            or host.endswith(".myqcloud.com")
-            or host.endswith(".qcloud.com")
-            or host.endswith(".alicdn.com")
-            or host.endswith(".alikunlun.com")
-            or host.endswith(".wscdns.com")
-            or host.endswith(".cdnhuya.com")
-            or ("huya" in (p.path or "").lower())
-        )
-    except Exception:
-        return False
 
 
 HOME_TEMPLATE = """<!doctype html>
@@ -393,12 +794,18 @@ HOME_TEMPLATE = """<!doctype html>
     </div>
     <ul>
       <li>自动按中文分 5 组：⭐ 明星专场、🎬 电影港片、📺 经典剧集、🎌 动漫轮播、🔥 热门一起看</li>
-      <li>已针对 Apple TV APTV / KSPlayer 自动清洗断层标记并防 403 透传，音画同步零卡顿</li>
-      <li>强制刷新频道列表：<code>{m3u_url}?refresh=1</code></li>
+      <li>采用虎牙官方 WUP 持久令牌 + 纯 Python 无损封装标准 HTTP-TS（video/mp2t），彻底告别 403 断流与无声</li>
+      <li>强制刷新频道列表：<code>{m3u_url}?refresh=1</code>（可选 FLV 直链：<code>?fmt=flv</code>）</li>
     </ul>
   </div>
 </body>
 </html>"""
+
+
+class FastHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -433,7 +840,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path in ("/iptv/lunbo.m3u", "/iptv/lunbo.m3u8", "/lunbo.m3u"):
             force = (qs.get("refresh") or [""])[0] == "1"
-            m3u_txt, _ = build_m3u(base_url, force_refresh=force)
+            fmt = (qs.get("fmt") or ["ts"])[0]
+            m3u_txt, _ = build_m3u(base_url, force_refresh=force, fmt=fmt)
             body = m3u_txt.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
@@ -445,75 +853,74 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             return
 
-        if parsed.path == "/iptv/ts":
-            ts_url = (qs.get("u") or [""])[0]
-            if not ts_url or not is_allowed_ts_url(ts_url):
-                self.send_response(403)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            last_err = None
-            for _ in range(2):
-                try:
-                    req = urllib.request.Request(ts_url, headers={"User-Agent": UA_PC})
-                    with urllib.request.urlopen(req, timeout=12) as r:
-                        self.send_response(r.status)
-                        self.send_header("Content-Type", r.headers.get("Content-Type") or "video/mp2t")
-                        clen = r.headers.get("Content-Length")
-                        if clen:
-                            self.send_header("Content-Length", clen)
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
-                        if not is_head:
-                            while True:
-                                chunk = r.read(65536)
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                    last_err = None
-                    break
-                except (BrokenPipeError, ConnectionResetError):
-                    last_err = None
-                    break
-                except Exception as e:
-                    last_err = e
-                    time.sleep(0.15)
-            if last_err is not None:
-                try:
-                    self.send_response(502)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                except Exception:
-                    pass
-            return
-
-        m = re.match(r"^/iptv/huya/([0-9A-Za-z_-]+)(?:\.m3u8)?$", parsed.path)
+        m = re.match(r"^/iptv/huya/([0-9A-Za-z_-]+)(?:\.(ts|flv|m3u8))?$", parsed.path)
         if m:
             rid = m.group(1)
-            try:
-                mode, payload = resolve_play_action(rid)
-            except Exception:
-                mode, payload = None, None
-            if mode == "redirect" and payload:
+            ext = m.group(2) or "ts"
+            if ext == "flv":
+                try:
+                    target = resolve_huya_flv(rid)
+                except Exception:
+                    target = None
+                if not target:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(302)
-                self.send_header("Location", payload)
+                self.send_header("Location", target)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if mode == "m3u8" and payload:
-                body = payload.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+            if ext == "m3u8":
+                self.send_response(302)
+                self.send_header("Location", f"{base_url}/iptv/huya/{rid}.ts")
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", "0")
                 self.end_headers()
-                if not is_head:
-                    self.wfile.write(body)
                 return
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
+
+            if is_head:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+
+            _, resp, _ = open_wup_flv_stream(rid)
+            if resp is None:
+                _, resp, _ = open_wup_flv_stream(rid, force_meta=True)
+            if resp is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.end_headers()
+
+            remux = FlvToTsRemuxer()
+            reconnects = 0
+            while True:
+                _, client_closed, _ = pipe_flv_to_ts(resp, remux, self.wfile.write)
+                if client_closed or reconnects >= 5:
+                    break
+                reconnects += 1
+                remux.rebase_for_reconnect()
+                time.sleep(0.3)
+                _, resp, _ = open_wup_flv_stream(rid, force_meta=(reconnects >= 2))
+                if resp is None:
+                    break
             return
 
         self.send_response(404)
@@ -536,7 +943,7 @@ def main():
     args = ap.parse_args()
     FETCH_PAGES = args.pages
     print(f"Huya Lunbo IPTV listening on http://{args.host}:{args.port}/iptv/lunbo.m3u", flush=True)
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv = FastHTTPServer((args.host, args.port), Handler)
     srv.serve_forever()
 
 
